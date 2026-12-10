@@ -9,3 +9,6 @@ venv/
 
 # Rust
 /target/
+
+# skill runtime artifacts (research notes, reports, session state)
+/files/
