@@ -1,0 +1,36 @@
+[package]
+name = "mobius"
+version = "0.1.0"
+edition = "2021"
+description = "Claude Code와 Codex 통합 계정 전환/자동 fallback CLI (Linux)"
+license = "MIT"
+publish = false
+
+[lib]
+name = "mobius"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mobius"
+path = "src/main.rs"
+
+# 원본: chussum/mobius (Swift/macOS, MIT). 포팅 기준 v0.5.1 (b6dcd0e, 2026-08-10).
+[dependencies]
+# preserve_order: 자격증명 blob 의 키 순서 보존. arbitrary_precision: ~/.claude.json 의 큰 정수 무손실.
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+ureq = "3"
+jiff = "0.2"
+regex = "1"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+clap = { version = "4", features = ["derive"] }
+signal-hook = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
