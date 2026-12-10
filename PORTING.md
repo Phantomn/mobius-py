@@ -6,29 +6,67 @@ upstream **[chussum/mobius](https://github.com/chussum/mobius)** (Swift/macOS) �
 
 포팅 기준: `v0.5.1` (`b6dcd0e`, 2026-08-10)
 
+> 2026-12-10 구현을 Python 에서 Rust 로 교체했고 Python 구현은 제거했다. 아래 "적용 이력", "결함" 절의
+> `*.py` 파일명과 코드 조각은 당시 Python 구현 기준의 기록이며, 같은 이름의 `src/*.rs` 가 대응한다.
+
 ---
 
 ## 모듈 대응
 
-| upstream (Swift) | 이 포크 (Python) |
+| upstream (Swift) | 이 포크 (Rust) |
 |---|---|
-| `MobiusCore/Models.swift` | `mobius/models.py` |
-| `MobiusCore/AccountStore.swift` | `mobius/store.py` |
-| `MobiusCore/ClaudeConfigIO.swift` | `mobius/claude_config.py` |
-| `MobiusCore/Switcher.swift` | `mobius/switcher.py` |
-| `MobiusCore/AutoSwitchEngine.swift` | `mobius/autoswitch.py` |
-| `MobiusCore/RateLimitParser.swift` | `mobius/ratelimit_parser.py` |
-| `MobiusCore/SessionLogWatcher.swift` | `mobius/log_watcher.py` |
-| `MobiusCore/TokenRefresher.swift` | `mobius/token_refresher.py` |
-| `MobiusCore/FallbackAuthChecker.swift` | `mobius/fallback_check.py` |
-| `MobiusCore/UsageFetcher.swift` | `mobius/usage.py` |
-| `MobiusCore/MobiusEnvironment.swift` | `mobius/env.py` |
-| `MobiusApp/AppState.swift` (틱 루프) | `mobius/daemon.py` |
-| `mobius/Mobius.swift` (CLI) | `mobius/cli.py` |
+| `MobiusCore/Models.swift` | `src/models.rs` |
+| `MobiusCore/AccountStore.swift` | `src/store.rs` |
+| `MobiusCore/ClaudeConfigIO.swift` | `src/claude_config.rs` |
+| `MobiusCore/Switcher.swift` | `src/switcher.rs` |
+| `MobiusCore/AutoSwitchEngine.swift` | `src/autoswitch.rs` |
+| `MobiusCore/RateLimitParser.swift` | `src/ratelimit_parser.rs` |
+| `MobiusCore/SessionLogWatcher.swift` | `src/log_watcher.rs` |
+| `MobiusCore/TokenRefresher.swift` | `src/token_refresher.rs` |
+| `MobiusCore/FallbackAuthChecker.swift` | `src/fallback_check.rs` |
+| `MobiusCore/UsageFetcher.swift` | `src/usage.rs` |
+| `MobiusCore/MobiusEnvironment.swift` | `src/env.rs` |
+| `MobiusApp/AppState.swift` (틱 루프) | `src/daemon.rs` |
+| `mobius/Mobius.swift` (CLI) | `src/cli.rs` |
 | `MobiusCore/KeychainClient.swift` | **없음** — Linux는 파일이 진실의 원천 |
 | `MobiusApp/Views/*`, `SyncEngine`, `DesktopSwitcher`, `UpdateChecker` | **없음** — macOS 전용 |
 | `MobiusCore/Codex*` | **미포팅** — Claude 경로만 옮겼다 |
 | `MobiusCore/AuthSuspicion.swift`, `UsagePollBreaker.swift` | **미포팅** (아래 갭 참조) |
+
+### 제거된 Python 모듈과 Rust 모듈의 대응
+
+| Python | Rust (`src/`) | 비고 |
+|---|---|---|
+| `env.py` | `env.rs` | 환경변수는 생성 시점에 굳힌다(시험이 프로세스 전역 env 를 건드리지 않게) |
+| `fsutil.py` | `fsutil.rs` | |
+| `models.py` | `models.rs` | serde derive 대신 손으로 쓴 느슨한 디코드(Python 의 `float()`/`bool()` 규칙) |
+| `credentials.py` | `credentials.rs` | |
+| `store.py` | `store.rs` | |
+| `claude_config.py` | `claude_config.rs` | `gap` 필드가 `time.sleep` monkeypatch 를 대신한다 |
+| `codex_config.py`, `codex_usage.py`, `usage.py`, `token_refresher.py` | 같은 이름 `.rs` | transport 를 인자로 주입 |
+| `fallback_check.py`, `switcher.py` | `fallback_check.rs`, `switcher.rs` | store 를 필드로 쥐지 않고 호출마다 `&mut AccountStore` 로 받는다 |
+| `autoswitch.py`, `ratelimit_parser.py`, `log_watcher.py` | 같은 이름 `.rs` | |
+| `daemon.py`, `cli.py`, `notify.py` | `daemon.rs`, `cli.rs`, `notify.rs` | CLI 는 `cli::run_with(argv, &Deps, out, err)` 로 시험 가능 |
+| `tests/test_*.py` (147건, 제거) | `tests/*.rs` | 1:1 이식. 시험은 `TestEnv` 임시 홈만 쓰고 실제 HTTP 는 `http::block_network` 로 패닉 |
+
+### Rust 구현과 제거된 Python 구현의 차이
+
+동작은 같게 옮겼고(차등 시험: 격리 홈에서 12개 시나리오의 종료 코드, 출력, 파일 내용, 파일 모드 일치),
+아래는 **의도했거나 확인된 차이**다.
+
+| 항목 | Python 판 | Rust 판 | 이유 |
+|---|---|---|---|
+| 세션 로그 읽기 | 새 파일을 `f.read()` 로 통째로 올림 | 64KB 버퍼로 한 줄씩. 16MB 넘는 줄은 건너뜀 | 실측: 400MB 새 파일에서 RSS 최고치 1,227MB(Python) vs 6.2MB(Rust). 실제 데몬의 cgroup 최고치 1.26GB 와 일치 |
+| UTF-8 이 깨진 줄 | 읽은 구간 전체를 버림 | 그 줄만 건너뜀 | 줄 하나가 뒤의 정상 hit 를 지우지 않게 |
+| JSON 파싱 전 선검사 | 모든 줄 파싱 | `rate_limit`, `isApiErrorMessage`, `promptSource`, `promptId`, `usage limit reached|` 가 없는 줄은 파싱 생략 | scan_line 이 hit 나 턴 시작을 내는 줄은 반드시 이 표지를 가진다(시험으로 고정) |
+| JSON 기록 | `ensure_ascii` 이스케이프, 구분자 `, ` | UTF-8 그대로, 컴팩트 | 읽기 호환(의미 동일). `~/.claude.json` 은 `sort_keys` 와 같은 키 순서 유지 |
+| 숫자 | Python int 무제한 | `arbitrary_precision` 로 원문 유지 | `~/.claude.json` 의 큰 정수 무손실 |
+| 오프셋 없는 ISO 시각 | 로컬 시각으로 해석 | 같음(`jiff` 폴백) | |
+| DST 겹침 시각의 두 번째 발생 | fold=1 을 이어받음 | 항상 첫 발생 | 1시간짜리 모호성, `shortcut:` 주석으로 기록 |
+| 오류 표시 | traceback, exit 1 | `오류: <메시지>`, exit 1 | |
+| `--help`, 인자 오류 문구 | argparse | clap (종료 코드 2 는 같음) | |
+| systemd unit | `shutil.which("mobius")` | 실행 중인 바이너리 경로 | |
+| usage 요청의 User-Agent | `Python-urllib/3.x` | `ureq/3.x` (토큰 갱신만 claude UA 고정, 둘 다 같음) | 실제 엔드포인트에 가짜 토큰으로 401 응답까지 확인(2026-12-10). **실계정 200 응답 경로는 아직 실행해 보지 않았다** |
 
 ### 구조적 차이 (판정에 반복해서 쓰인다)
 

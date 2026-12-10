@@ -2,12 +2,12 @@
 
 macOS 메뉴바 앱 **Mobius**의 코어를 Linux CLI로 포팅한 것. Claude Code 계정을
 전환하고, primary 계정이 사용 한도에 도달하면 fallback 계정으로 **자동 전환**한 뒤
-primary가 회복되면 되돌아온다. 런타임 의존성 없음(Python 3.10+ 표준 라이브러리만).
+primary가 회복되면 되돌아온다. 단일 Rust 바이너리(약 4.6MB)이고, 데몬은 로그 크기와 무관하게 수 MB 메모리로 돈다.
 
 ## 원본 (upstream)
 
 이 저장소는 **[chussum/mobius](https://github.com/chussum/mobius)** (Swift/macOS)의
-비공식 Python 포크다. 원본과 이 포크 모두 MIT 라이선스이며, 원 저작권 고지는
+비공식 Rust 포팅이다(2026-12-10 Python 구현을 Rust 로 교체했다). 원본과 이 포크 모두 MIT 라이선스이며, 원 저작권 고지는
 [LICENSE](LICENSE)에 함께 담겨 있다.
 
 | | |
@@ -16,8 +16,7 @@ primary가 회복되면 되돌아온다. 런타임 의존성 없음(Python 3.10+
 | 포팅 기준 | `v0.5.1` (`b6dcd0e`, 2026-08-10) |
 
 포팅 범위는 **MobiusCore의 Claude 경로**로 한정된다. 메뉴바 UI·Claude Desktop 연동·
-멀티 Mac 동기화·DMG 자동 업데이트는 macOS 전용이라 옮기지 않았고, Codex 지원은
-아직 포팅하지 않았다. 자동 전환은 데몬(`--watch` 또는 systemd)이 담당한다.
+멀티 Mac 동기화, DMG 자동 업데이트는 macOS 전용이라 옮기지 않았다. 자동 전환은 데몬(`--watch` 또는 systemd)이 담당한다.
 
 upstream 변경을 반영할 때는 [PORTING.md](PORTING.md)의 대응표를 갱신한다 —
 어떤 커밋을 왜 적용했는지, 왜 적용하지 않았는지가 거기 기록된다.
@@ -38,13 +37,19 @@ Linux의 Claude Code는 자격증명을 **Keychain이 아니라 `~/.claude/.cred
 
 ```bash
 git clone https://github.com/Phantomn/mobius-py.git
-pip install --user ./mobius-py
+cd mobius-py
+cargo install --path . --root ~/.local   # ~/.local/bin/mobius
 ```
 
-`mobius` 명령이 PATH에 생긴다. 코드를 복사해 설치하므로 저장소를 옮겨도 동작한다.
+rustc 1.100.1 에서 빌드를 확인했다. rustls 의 aws-lc-sys 때문에 C 컴파일러가 필요할 수 있다.
 저장소 코드를 고친 뒤에는 같은 명령으로 다시 설치하고 `systemctl --user restart mobius`로 반영한다.
-(`-e` 편집 설치는 저장소 절대경로를 기록해 저장소를 옮기면 `ModuleNotFoundError`로 깨진다.)
-(설치 없이 `PYTHONPATH=. python3 -m mobius ...` 로도 실행 가능)
+
+### Python 구현에서 옮겨 올 때
+
+`accounts.json`, `secrets/` 형식은 같아 그대로 이어서 쓴다. Python 판 `mobius`(pip 설치)가 PATH 앞에 남아 있으면
+`pip uninstall mobius-py` 로 지운다. 데몬 unit 은 `mobius auto --install-service` 로 다시 만들고
+`systemctl --user daemon-reload && systemctl --user restart mobius` 한다.
+Python 판 데몬이 Rust 판보다 무거웠던 이유와 실측은 [PORTING.md](PORTING.md) 에 있다.
 
 ## 사용법
 
@@ -128,27 +133,30 @@ mobius advisory off
 
 ```bash
 MOBIUS_HOME=/tmp/mobtest mobius ...      # 실제 ~/.claude 를 건드리지 않고 격리 실행
-PYTHONPATH=. python3 -m pytest tests -q  # 유닛/통합 테스트
+cargo test                               # 유닛/통합 테스트
+cargo clippy --all-targets && cargo fmt --check
 ```
 
 ## 구조
 
 ```
-mobius/
-  env.py              경로 컨테이너 (MOBIUS_HOME override)
-  models.py           데이터 모델 (관대 디코드)
-  credentials.py      토큰 blob 파싱/재구성
-  claude_config.py    라이브 자격증명 읽기/쓰기 (안정 읽기)
-  store.py            프로필/비밀 스냅샷 영속 (0600)
-  switcher.py         전환/롤백/reconcile/adopt
-  ratelimit_parser.py 세션 로그 rate-limit 이벤트 파서
-  log_watcher.py      세션 로그 tail (오프셋 추적)
-  autoswitch.py       자동 전환 상태머신
-  token_refresher.py  OAuth refresh (폴백 생사 판정)
-  usage.py            usage 엔드포인트 조회
-  codex_config.py     Codex auth.json 읽기/쓰기
-  codex_usage.py      Codex 사용량 창 조회
-  fallback_check.py   폴백 계정 생사 검증
-  daemon.py           자동 전환 틱 루프
-  cli.py              CLI 진입점
+src/
+  env.rs              경로 컨테이너 (MOBIUS_HOME override)
+  models.rs           데이터 모델 (관대 디코드)
+  credentials.rs      토큰 blob 파싱/재구성
+  claude_config.rs    라이브 자격증명 읽기/쓰기 (안정 읽기)
+  store.rs            프로필/비밀 스냅샷 영속 (0600)
+  switcher.rs         전환/롤백/reconcile/adopt
+  ratelimit_parser.rs 세션 로그 rate-limit 이벤트 파서
+  log_watcher.rs      세션 로그 tail (오프셋 추적, 줄 단위 스트리밍)
+  autoswitch.rs       자동 전환 상태머신
+  token_refresher.rs  OAuth refresh (폴백 생사 판정)
+  usage.rs            usage 엔드포인트 조회
+  codex_config.rs     Codex auth.json 읽기/쓰기
+  codex_usage.rs      Codex 사용량 창 조회
+  fallback_check.rs   폴백 계정 생사 검증
+  daemon.rs           자동 전환 틱 루프
+  cli.rs, main.rs     CLI 진입점
+  http.rs, notify.rs, fsutil.rs, timeutil.rs, error.rs  공용
+tests/                모듈별 통합 시험 (tests/common 이 임시 홈 헬퍼)
 ```
