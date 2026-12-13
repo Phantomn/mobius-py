@@ -1,0 +1,5 @@
+{
+  "env": {
+    "HARNESS_FULL_HOOKS": "1"
+  }
+}
