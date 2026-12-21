@@ -960,10 +960,14 @@ impl Daemon {
             let Some(snap) = self.store.secret(&id)? else {
                 continue;
             };
-            let Some(exp) = credentials::refresh_token_expires_at(&snap.credentials_blob) else {
-                continue;
-            };
-            if exp - now >= PROACTIVE_RENEW_WINDOW {
+            // 폴백의 저장 사본은 claude 가 갱신해 주지 않는다 — 두 만료 중 하나라도 다가오면 미리 회전한다.
+            // access 만 보는 쪽이 빠지면 전환 뒤 8시간이 지난 폴백은 list 에서 "저장된 토큰 만료" 로 남는다.
+            let blob = &snap.credentials_blob;
+            let access_due =
+                credentials::expires_at(blob).is_some_and(|e| e - now < PROACTIVE_SWEEP_INTERVAL);
+            let refresh_due = credentials::refresh_token_expires_at(blob)
+                .is_some_and(|e| e - now < PROACTIVE_RENEW_WINDOW);
+            if !access_due && !refresh_due {
                 continue;
             }
             let last = self

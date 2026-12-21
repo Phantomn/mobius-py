@@ -540,3 +540,51 @@ fn daemon_auto_switches_on_rate_limit() {
         serde_json::from_slice(&std::fs::read(env.credentials_file()).unwrap()).unwrap();
     assert_eq!(live["claudeAiOauth"]["accessToken"], "rotated");
 }
+
+// ---------- 폴백 토큰 선제 회전 ----------
+
+/// A(활성 라이브) + access 만료 시각만 바꾼 폴백 B. refresh 호출 수를 센다.
+fn sweep_daemon(env: &TestEnv, b_access_exp_ms: i64) -> (Daemon, AccountProfile, Rc<RefCell<u32>>) {
+    let (mut d, _a) = live_daemon(env);
+    let calls = Rc::new(RefCell::new(0u32));
+    let c = calls.clone();
+    d.fallback_checker.refresher = OAuthTokenRefresher::with_transport(Box::new(move |_body| {
+        *c.borrow_mut() += 1;
+        let v = json!({
+            "access_token": "rotated", "refresh_token": "rot2",
+            "expires_in": 3600, "refresh_token_expires_in": 9_000_000, "scope": "s",
+        });
+        Ok((200, serde_json::to_vec(&v).unwrap()))
+    }));
+    let blob = common::Blob::new("B")
+        .expires_ms(b_access_exp_ms)
+        .rte_ms(((NOW + 30.0 * 86400.0) * 1000.0) as i64) // refresh 토큰은 30일 남음
+        .build();
+    let snap = CredentialsSnapshot {
+        credentials_blob: blob,
+        oauth_account: Some(json!({"emailAddress": "b@example.com"})),
+    };
+    let b = d.store.upsert_profile("b", &snap).unwrap();
+    (d, b, calls)
+}
+
+#[test]
+fn sweep_rotates_fallback_with_expired_access_token() {
+    let env = TestEnv::new();
+    let (mut d, b, calls) = sweep_daemon(&env, ((NOW - 3600.0) * 1000.0) as i64);
+    d.tick(NOW).unwrap();
+    assert_eq!(*calls.borrow(), 1);
+    let blob = d.store.secret(&b.id).unwrap().unwrap().credentials_blob;
+    assert_eq!(
+        mobius::credentials::access_token(&blob).as_deref(),
+        Some("rotated")
+    );
+}
+
+#[test]
+fn sweep_skips_fallback_with_fresh_access_token() {
+    let env = TestEnv::new();
+    let (mut d, _b, calls) = sweep_daemon(&env, ((NOW + 5.0 * 3600.0) * 1000.0) as i64);
+    d.tick(NOW).unwrap();
+    assert_eq!(*calls.borrow(), 0);
+}
