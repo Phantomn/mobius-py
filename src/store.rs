@@ -8,12 +8,22 @@ use crate::env::MobiusEnvironment;
 use crate::error::{Error, Result};
 use crate::fsutil::write_atomic;
 use crate::models::{
-    new_account_id, oauth_identity, AccountProfile, AccountSecrets, AccountsFile, AdvisoryRecord,
-    CodexCredentialsSnapshot, CredentialsSnapshot,
+    new_account_id, oauth_identity, AccountKind, AccountProfile, AccountSecrets, AccountsFile,
+    AdvisoryRecord, CodexCredentialsSnapshot, CredentialsSnapshot,
 };
 use serde_json::Value;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+
+/// add_env_account 의 입력. 비밀은 따로 받는다.
+#[derive(Clone, Debug, Default)]
+pub struct EnvAccountSpec {
+    pub nickname: String,
+    pub kind: AccountKind,
+    pub base_url: String,
+    pub model: String,
+    pub context_tokens: Option<u64>,
+}
 
 /// 요금제 키 중 개인 Ultra 계정에는 planDisplayName, 같은 이메일의 팀 계정에는 seatTier 만 있었다
 /// (2026-11-27 실측).
@@ -251,6 +261,69 @@ impl AccountStore {
         self.set_codex_secret(snapshot, &id)?;
         self.save()?;
         Ok(self.find(&id)?.clone())
+    }
+
+    /// oauthToken, api 계정을 등록한다. 같은 닉네임의 같은 종류 계정이 있으면 갱신한다.
+    /// 비밀(토큰, 키)은 secrets 파일에만 쓴다.
+    pub fn add_env_account(
+        &mut self,
+        spec: &EnvAccountSpec,
+        secret: &str,
+    ) -> Result<AccountProfile> {
+        if !spec.kind.is_env() {
+            return Err(Error::Other("oauth 계정은 capture 로 등록합니다".into()));
+        }
+        let existing = self
+            .file
+            .accounts
+            .iter()
+            .find(|a| a.nickname == spec.nickname)
+            .map(|a| (a.id.clone(), a.kind));
+        let id = match existing {
+            Some((_, kind)) if kind != spec.kind => {
+                return Err(Error::Other(format!(
+                    "'{}' 은(는) 이미 {} 계정입니다 — 다른 이름을 쓰거나 먼저 remove 하세요",
+                    spec.nickname,
+                    kind.as_str()
+                )))
+            }
+            Some((id, _)) => id,
+            None => {
+                let p = AccountProfile::new(new_account_id(), &spec.nickname, "");
+                let id = p.id.clone();
+                self.file.accounts.push(p);
+                id
+            }
+        };
+        {
+            let p = self.find_mut(&id)?;
+            p.kind = spec.kind;
+            p.has_claude_credentials = true; // Claude Code 가 쓸 수 있는 계정 — 자동 전환 후보
+            p.needs_reauth = false;
+            p.api_base_url = spec.base_url.clone();
+            p.api_model = spec.model.clone();
+            p.api_context_tokens = spec.context_tokens;
+            p.tier_description = match spec.kind {
+                AccountKind::OauthToken => "setup-token".into(),
+                _ => format!("API {}", spec.model),
+            };
+        }
+        self.ensure_secrets_dir()?;
+        let mut stored = self.secrets(&id)?.unwrap_or_default();
+        match spec.kind {
+            AccountKind::OauthToken => stored.oauth_token = Some(secret.to_string()),
+            _ => stored.api_key = Some(secret.to_string()),
+        }
+        self.write_secrets(&id, &stored)?;
+        self.save()?;
+        Ok(self.find(&id)?.clone())
+    }
+
+    /// oauthToken 계정의 토큰 또는 api 계정의 키.
+    pub fn env_secret(&self, account_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .secrets(account_id)?
+            .and_then(|s| s.oauth_token.or(s.api_key)))
     }
 
     // ---------- 비밀 스냅샷 (0600 파일) ----------

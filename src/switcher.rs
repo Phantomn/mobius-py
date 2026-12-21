@@ -76,6 +76,12 @@ impl Switcher {
         if !store.file.accounts.iter().any(|a| a.id == account_id) {
             return Err(Error::UnknownAccount);
         }
+        if store.find(account_id)?.kind.is_env() {
+            // setup-token, api 계정은 세션 환경(mobius env)으로 넘긴다 — 자격 파일과 Codex 인증은
+            // 그대로 둔다. 떠나는 oauth 계정의 최신 토큰만 되저장한다.
+            self.resave_live_into_matching_profile(store)?;
+            return store.set_active(Some(account_id));
+        }
         let claude_target = store.secret(account_id)?;
         let codex_target = store.codex_secret(account_id)?;
         if claude_target.is_none() && codex_target.is_none() {

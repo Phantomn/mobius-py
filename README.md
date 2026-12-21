@@ -80,6 +80,34 @@ Claude와 Codex 자격이 같은 계정에 로그인되어 있을 때 같은 이
 하나의 프로필에 두 자격이 병합된다. `mobius switch <이름>`은 해당 프로필에 저장된 자격을
 교체하며, Codex 플러그인은 다음 작업부터 교체된 `~/.codex/auth.json`을 사용한다.
 
+### setup-token 과 호환 API 계정 (Raon 등)
+
+`claude setup-token` 장기 토큰과 Anthropic Messages 호환 API 도 계정으로 등록한다. 토큰과 키는
+표준 입력으로만 받아 `secrets/<id>.json`(0600)에 둔다. 명세: `docs/spec/specs/accounts/spec.md`.
+
+```bash
+mobius add work-token --oauth-token < token.txt
+mobius add raon --api-base-url https://raon-api.krafton.ai --model raon-1-mini --context-tokens 262144 < key.txt
+mobius env raon          # 그 계정으로 claude 를 띄울 export/unset 문장
+```
+
+이 계정들은 자격 파일이 아니라 세션 환경변수(`CLAUDE_CODE_OAUTH_TOKEN`, 또는 `ANTHROPIC_BASE_URL` 과
+`ANTHROPIC_AUTH_TOKEN`)로 넘기므로, claude 를 띄우는 셸 함수가 `mobius env` 를 읽어야 한다.
+
+```zsh
+cc() {
+  local who=
+  [[ $1 == @* ]] && { who=${1#@}; shift; }
+  local e; e=$(mobius env ${who:+"$who"}) || return 1
+  ( eval "$e"; exec claude "$@" )
+}
+```
+
+`cc` 는 활성 계정으로, `cc @raon` 은 그 세션만 raon 으로 연다. 로그인 자격 파일 계정은 전역 하나라
+활성 계정일 때만 `cc` 로 쓸 수 있고, 다른 계정은 `mobius switch` 로 바꾼다. setup-token 계정의
+사용량은 1토큰 요청의 `anthropic-ratelimit-unified-*` 응답 헤더로 읽고(사용량 API 는 이 토큰에 403),
+호환 API 계정은 사용량을 표시하지 않는다.
+
 ### 자동 전환 상시 구동 (systemd)
 
 ```bash

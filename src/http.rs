@@ -51,6 +51,36 @@ pub fn get(url: &str, headers: &[(&str, &str)], timeout: Duration) -> Result<Res
     Ok((status, resp.body_mut().read_to_vec().map_err(net)?))
 }
 
+/// (상태, 응답 헤더, 본문). 헤더 이름은 소문자.
+pub type FullResponse = (u16, Vec<(String, String)>, Vec<u8>);
+
+/// 응답 헤더까지 돌려주는 POST — setup-token 의 사용률은 헤더로만 온다.
+pub fn post_with_headers(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    timeout: Duration,
+) -> Result<FullResponse> {
+    guard(url);
+    let mut req = agent(timeout).post(url);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let mut resp = req.send(body).map_err(net)?;
+    let status = resp.status().as_u16();
+    let hdrs = resp
+        .headers()
+        .iter()
+        .filter_map(|(k, v)| {
+            Some((
+                k.as_str().to_ascii_lowercase(),
+                v.to_str().ok()?.to_string(),
+            ))
+        })
+        .collect();
+    Ok((status, hdrs, resp.body_mut().read_to_vec().map_err(net)?))
+}
+
 pub fn post(
     url: &str,
     headers: &[(&str, &str)],
