@@ -91,8 +91,9 @@ enum Cmd {
 #[derive(Default)]
 pub struct Deps {
     pub env: Option<MobiusEnvironment>,
-    pub usage_transport: Option<Box<usage::Transport>>,
-    pub codex_transport: Option<Box<codex_usage::Transport>>,
+    /// list 는 계정마다 스레드를 띄워 조회한다 — 그래서 transport 는 Send + Sync 여야 한다.
+    pub usage_transport: Option<Box<usage::SyncTransport>>,
+    pub codex_transport: Option<Box<codex_usage::SyncTransport>>,
     /// 안정 읽기의 두 읽기 사이 간격(None = 기본 700ms).
     pub gap: Option<Duration>,
 }
@@ -247,10 +248,41 @@ fn render_usage_lines(s: &crate::models::UsageSnapshot, now: f64, provider: &str
     ]
 }
 
-fn usage_lines(ctx: &Ctx, deps: &Deps, p: &AccountProfile, now: f64) -> Result<Vec<String>> {
-    let Some(snap) = ctx.store.secret(&p.id)?.filter(|_| !p.needs_reauth) else {
+/// 활성 계정의 라이브 자격증명 (계정 id, blob). 표시용 조회에만 쓴다.
+///
+/// 저장하지 않으므로 안정 읽기(700ms 간격 두 번 읽기)를 거치지 않는다 — 그 장치는 "새 토큰 + 옛
+/// 이메일" 을 **저장**하지 않으려는 것이다. 저장은 데몬의 5분 싱크와 switch 의 되저장이 맡는다.
+/// 로그인 도중이라 토큰의 계정이 저장 사본과 다르면 쓰지 않는다(저장 사본으로 조회).
+fn live_active_blob(ctx: &Ctx) -> Option<(String, Vec<u8>)> {
+    let ident = ctx.switcher.io.live_identity().ok()??;
+    let id = ctx.store.find_claude_profile(&ident)?.id.clone();
+    if ctx.store.file.active_account_id.as_deref() != Some(id.as_str()) {
+        return None;
+    }
+    let live = ctx.switcher.io.read_live_snapshot().ok()??.credentials_blob;
+    let stored = ctx.store.secret(&id).ok()??.credentials_blob;
+    match (
+        credentials::account_uuid(&live),
+        credentials::account_uuid(&stored),
+    ) {
+        (Some(a), Some(b)) if a != b => None,
+        _ => Some((id, live)),
+    }
+}
+
+fn usage_lines(
+    ctx: &Ctx,
+    deps: &Deps,
+    p: &AccountProfile,
+    live: Option<&[u8]>,
+    now: f64,
+) -> Result<Vec<String>> {
+    let Some(mut snap) = ctx.store.secret(&p.id)?.filter(|_| !p.needs_reauth) else {
         return Ok(vec![]);
     };
+    if let Some(blob) = live {
+        snap.credentials_blob = blob.to_vec();
+    }
     // fetch 는 실패를 전부 None 으로 접는다(데몬이 그 계약에 기댄다) — 원인 표시용으로 응답만 엿본다.
     let responses = RefCell::new(Vec::<u16>::new());
     let transport = |token: &str| {
@@ -295,7 +327,11 @@ fn codex_snapshot_lines(
         Ok(a) => a,
         Err(_) => return fail("Codex 인증 형식 오류".into()),
     };
-    match codex_usage::fetch(&auth, now, deps.codex_transport.as_deref()) {
+    let transport = deps
+        .codex_transport
+        .as_deref()
+        .map(|t| -> &codex_usage::Transport { t });
+    match codex_usage::fetch(&auth, now, transport) {
         Err(Error::Unauthorized) => fail("Codex 토큰 거부(재로그인 필요)".into()),
         Err(e) => fail(format!("네트워크 오류 — {e}")),
         Ok(None) => fail("Codex 응답 해석 실패".into()),
@@ -307,21 +343,29 @@ fn account_usage_lines(
     ctx: &Ctx,
     deps: &Deps,
     p: &AccountProfile,
+    live: Option<&[u8]>,
     now: f64,
 ) -> Result<Vec<String>> {
-    let mut v = usage_lines(ctx, deps, p, now)?;
-    v.extend(codex_snapshot_lines(ctx, deps, p, now)?);
-    Ok(v)
+    // Claude 와 Codex 조회는 서로 무관한 HTTP 왕복이다 — 동시에 보낸다.
+    std::thread::scope(|s| {
+        let codex = s.spawn(|| codex_snapshot_lines(ctx, deps, p, now));
+        let mut v = usage_lines(ctx, deps, p, live, now)?;
+        v.extend(join(codex)?);
+        Ok(v)
+    })
 }
 
-/// 활성 계정 사본은 claude 가 토큰을 교체한 뒤 데몬의 5분 싱크 전까지 낡아 있다 — 조회 전에 맞춘다.
+/// 스레드의 패닉은 그대로 다시 던진다(시험의 네트워크 차단 패닉이 묻히지 않게).
+fn join<T>(h: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+/// 조회 전에 계정 목록을 라이브 로그인과 맞춘다. 활성 계정의 낡은 토큰 사본(claude 가 교체한 뒤 데몬의
+/// 5분 싱크 전)은 되저장하지 않고 조회 때 라이브 토큰으로 대신한다 — live_active_blob 참조.
 fn sync_before_usage(ctx: &mut Ctx) -> Result<()> {
     ctx.switcher
         .adopt_codex_account_if_unregistered(&mut ctx.store)?;
-    ctx.switcher.reconcile(&mut ctx.store)?;
-    ctx.switcher
-        .refresh_active_snapshot_if_stable(&mut ctx.store)?;
-    Ok(())
+    ctx.switcher.reconcile(&mut ctx.store)
 }
 
 fn cmd_list(ctx: &mut Ctx, deps: &Deps, out: &mut dyn Write) -> Result<i32> {
@@ -335,7 +379,26 @@ fn cmd_list(ctx: &mut Ctx, deps: &Deps, out: &mut dyn Write) -> Result<i32> {
         return Ok(0);
     }
     let active_id = ctx.store.file.active_account_id.clone();
-    for (i, p) in ctx.store.file.accounts.iter().enumerate() {
+    let live = live_active_blob(ctx);
+    // 계정마다 HTTP 왕복이 있다 — 모두 동시에 보내고, 출력은 계정 순서대로 한다.
+    let ctx_ref: &Ctx = ctx;
+    let usage: Vec<Result<Vec<String>>> = std::thread::scope(|s| {
+        let handles: Vec<_> = ctx_ref
+            .store
+            .file
+            .accounts
+            .iter()
+            .map(|p| {
+                let live = live
+                    .as_ref()
+                    .filter(|(id, _)| *id == p.id)
+                    .map(|(_, b)| b.as_slice());
+                s.spawn(move || account_usage_lines(ctx_ref, deps, p, live, now))
+            })
+            .collect();
+        handles.into_iter().map(join).collect()
+    });
+    for ((i, p), lines) in ctx.store.file.accounts.iter().enumerate().zip(usage) {
         let active = if Some(&p.id) == active_id.as_ref() {
             "●"
         } else {
@@ -364,7 +427,7 @@ fn cmd_list(ctx: &mut Ctx, deps: &Deps, out: &mut dyn Write) -> Result<i32> {
             p.tier_description,
             fmt_reset(p, now)
         );
-        for line in account_usage_lines(ctx, deps, p, now)? {
+        for line in lines? {
             w!(out, "{line}");
         }
     }
@@ -506,7 +569,14 @@ fn cmd_status(ctx: &mut Ctx, deps: &Deps, out: &mut dyn Write) -> Result<i32> {
         active.email_address,
         fmt_reset(&active, now)
     );
-    for line in account_usage_lines(ctx, deps, &active, now)? {
+    let live = live_active_blob(ctx).filter(|(id, _)| *id == active.id);
+    for line in account_usage_lines(
+        ctx,
+        deps,
+        &active,
+        live.as_ref().map(|(_, b)| b.as_slice()),
+        now,
+    )? {
         w!(out, "{line}");
     }
     let f = &ctx.store.file;

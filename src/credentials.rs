@@ -74,6 +74,16 @@ pub fn expires_at(blob: &[u8]) -> Option<f64> {
     ms_to_seconds(token_dict(&obj).get("expiresAt"))
 }
 
+/// 토큰이 속한 계정의 UUID. 계정이 엇갈린 사본을 걸러낼 때 쓴다.
+pub fn account_uuid(blob: &[u8]) -> Option<String> {
+    let obj = loads(blob)?;
+    token_dict(&obj)
+        .get("accountUuid")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
 pub fn refresh_token_expires_at(blob: &[u8]) -> Option<f64> {
     let obj = loads(blob)?;
     ms_to_seconds(token_dict(&obj).get("refreshTokenExpiresAt"))

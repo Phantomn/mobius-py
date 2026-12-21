@@ -15,6 +15,8 @@ pub const ENDPOINT: &str = "https://chatgpt.com/backend-api/wham/usage";
 
 /// 전송 계층 — (access token, account id) 를 받아 (상태 코드, 본문).
 pub type Transport = dyn Fn(&str, &str) -> Result<Response>;
+/// 스레드 사이로 넘길 수 있는 transport — CLI 가 계정별로 동시에 조회할 때 쓴다.
+pub type SyncTransport = dyn Fn(&str, &str) -> Result<Response> + Send + Sync;
 /// 빌려 쓰는 transport(호출 한 번 동안만 산다) — fetch 인자용.
 pub type TransportRef<'a> = Option<&'a dyn Fn(&str, &str) -> Result<Response>>;
 
