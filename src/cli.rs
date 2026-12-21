@@ -8,11 +8,13 @@ use crate::codex_config::CodexConfigIO;
 use crate::daemon::Daemon;
 use crate::env::MobiusEnvironment;
 use crate::error::{Error, Result};
+use crate::models::AccountKind;
 use crate::models::AccountProfile;
 use crate::store::AccountStore;
+use crate::store::EnvAccountSpec;
 use crate::switcher::Switcher;
 use crate::timeutil::{local_fmt, now};
-use crate::{codex_usage, credentials, usage};
+use crate::{codex_usage, credentials, token_usage, usage};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::cell::RefCell;
 use std::io::Write;
@@ -66,6 +68,28 @@ enum Cmd {
         /// 저장할 닉네임
         name: String,
     },
+    /// setup-token 이나 호환 API(Raon 등)를 계정으로 등록 — 토큰이나 키는 표준 입력으로 받는다
+    Add {
+        /// 저장할 닉네임 (`cc @닉네임` 으로 고른다)
+        name: String,
+        /// `claude setup-token` 장기 토큰 계정 (CLAUDE_CODE_OAUTH_TOKEN)
+        #[arg(long, conflicts_with = "api_base_url")]
+        oauth_token: bool,
+        /// Anthropic Messages 호환 API 의 base URL
+        #[arg(long, value_name = "URL", requires = "model")]
+        api_base_url: Option<String>,
+        /// 호환 API 의 모델 이름
+        #[arg(long, value_name = "MODEL")]
+        model: Option<String>,
+        /// 모델의 문맥 창(토큰) — CLAUDE_CODE_MAX_CONTEXT_TOKENS 로 넘긴다
+        #[arg(long, value_name = "N")]
+        context_tokens: Option<u64>,
+    },
+    /// 계정(생략 시 활성 계정)으로 claude 를 띄울 셸 문장 출력 — `eval "$(mobius env 이름)"`
+    Env {
+        /// 계정 닉네임
+        name: Option<String>,
+    },
     /// 한도 차기 전 미리 전환 (기본 꺼짐)
     Advisory {
         /// on 또는 off
@@ -96,6 +120,9 @@ pub struct Deps {
     pub codex_transport: Option<Box<codex_usage::SyncTransport>>,
     /// 안정 읽기의 두 읽기 사이 간격(None = 기본 700ms).
     pub gap: Option<Duration>,
+    pub token_transport: Option<Box<token_usage::SyncTransport>>,
+    /// add 의 표준 입력 대신 쓸 값(시험용).
+    pub stdin: Option<String>,
 }
 
 struct Ctx {
@@ -277,6 +304,16 @@ fn usage_lines(
     live: Option<&[u8]>,
     now: f64,
 ) -> Result<Vec<String>> {
+    match p.kind {
+        AccountKind::Oauth => {}
+        AccountKind::OauthToken => return token_usage_lines(ctx, deps, p, now),
+        AccountKind::Api => {
+            return Ok(vec![format!(
+                "      [사용량 API 없음: {} @ {}]",
+                p.api_model, p.api_base_url
+            )])
+        }
+    }
     let Some(mut snap) = ctx.store.secret(&p.id)?.filter(|_| !p.needs_reauth) else {
         return Ok(vec![]);
     };
@@ -311,6 +348,26 @@ fn usage_lines(
             vec![format!("      [사용량 조회 실패: {reason}]")]
         }
     })
+}
+
+/// setup-token 계정 — 1토큰 요청의 한도 헤더로 읽는다(token_usage 참조).
+fn token_usage_lines(ctx: &Ctx, deps: &Deps, p: &AccountProfile, now: f64) -> Result<Vec<String>> {
+    let fail = |m: String| Ok(vec![format!("      [사용량 조회 실패: {m}]")]);
+    let Some(token) = ctx.store.env_secret(&p.id)? else {
+        return fail("저장된 토큰 없음".into());
+    };
+    let transport = deps
+        .token_transport
+        .as_deref()
+        .map(|t| -> &token_usage::Transport { t });
+    match token_usage::fetch(&token, now, transport) {
+        Ok(Some(u)) => Ok(render_usage_lines(&u, now, "Claude")),
+        Ok(None) => fail("응답에 한도 헤더 없음".into()),
+        Err(Error::Unauthorized) => {
+            fail("토큰 거부(401/403) — claude setup-token 으로 재발급".into())
+        }
+        Err(e) => fail(format!("네트워크 오류 — {e}")),
+    }
 }
 
 fn codex_snapshot_lines(
@@ -419,11 +476,16 @@ fn cmd_list(ctx: &mut Ctx, deps: &Deps, out: &mut dyn Write) -> Result<i32> {
         } else {
             format!("  [{}]", p.organization_name)
         };
+        // setup-token, api 계정은 이메일을 모른다 — 빈 <> 대신 생략한다.
+        let email = if p.email_address.is_empty() {
+            String::new()
+        } else {
+            format!("  <{}>", p.email_address)
+        };
         w!(
             out,
-            "{active} {role}  {}  <{}>{org}  {}{}{reauth}",
+            "{active} {role}  {}{email}{org}  {}{}{reauth}",
             p.nickname,
-            p.email_address,
             p.tier_description,
             fmt_reset(p, now)
         );
@@ -457,6 +519,9 @@ fn cmd_switch(ctx: &mut Ctx, name: &str, out: &mut dyn Write, err: &mut dyn Writ
         target.email_address
     );
     w!(out, "실행 중인 세션에는 즉시 적용되지 않을 수 있습니다 — 새 세션이나 새 Codex 작업부터 적용하세요.");
+    if target.kind.is_env() {
+        w!(out, "이 계정은 cc 로 연 새 세션에 적용됩니다 — 그냥 claude 로 열면 로그인 자격 파일의 계정을 씁니다.");
+    }
     Ok(0)
 }
 
@@ -685,6 +750,151 @@ fn cmd_capture(ctx: &mut Ctx, name: &str, out: &mut dyn Write, err: &mut dyn Wri
     Ok(0)
 }
 
+fn read_secret(deps: &Deps) -> Result<String> {
+    let raw = match &deps.stdin {
+        Some(s) => s.clone(),
+        None => {
+            let mut s = String::new();
+            std::io::stdin().read_line(&mut s)?;
+            s
+        }
+    };
+    Ok(raw.trim().to_string())
+}
+
+fn cmd_add(
+    ctx: &mut Ctx,
+    deps: &Deps,
+    spec: &EnvAccountSpec,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<i32> {
+    let secret = read_secret(deps)?;
+    if secret.is_empty() {
+        w!(
+            err,
+            "표준 입력으로 토큰이나 키를 주세요 (예: mobius add raon ... < key.txt)."
+        );
+        return Ok(1);
+    }
+    let p = match ctx.store.add_env_account(spec, &secret) {
+        Ok(p) => p,
+        Err(e) => {
+            w!(err, "등록 실패: {e}");
+            return Ok(1);
+        }
+    };
+    w!(out, "등록 완료: {} ({})", p.nickname, p.tier_description);
+    w!(
+        out,
+        "새 세션: cc @{} — 기본으로 쓰려면 mobius switch {}",
+        p.nickname,
+        p.nickname
+    );
+    Ok(0)
+}
+
+/// mobius env 가 다루는 인증, 모델 변수 — 계정 종류마다 이 중 일부를 export 하고 나머지는 unset 한다.
+const SESSION_VARS: [&str; 10] = [
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+];
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// 계정 하나의 세션 변수. oauth 는 빈 목록(자격 파일을 쓴다).
+pub fn session_exports(p: &AccountProfile, secret: Option<&str>) -> Vec<(&'static str, String)> {
+    match p.kind {
+        AccountKind::Oauth => vec![],
+        AccountKind::OauthToken => {
+            vec![(
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                secret.unwrap_or_default().to_string(),
+            )]
+        }
+        AccountKind::Api => {
+            let m = p.api_model.clone();
+            let mut v = vec![
+                ("ANTHROPIC_BASE_URL", p.api_base_url.clone()),
+                (
+                    "ANTHROPIC_AUTH_TOKEN",
+                    secret.unwrap_or_default().to_string(),
+                ),
+                ("ANTHROPIC_MODEL", m.clone()),
+                ("ANTHROPIC_DEFAULT_OPUS_MODEL", m.clone()),
+                ("ANTHROPIC_DEFAULT_SONNET_MODEL", m.clone()),
+                ("ANTHROPIC_DEFAULT_HAIKU_MODEL", m.clone()),
+                ("CLAUDE_CODE_SUBAGENT_MODEL", m),
+            ];
+            if let Some(n) = p.api_context_tokens {
+                v.push(("CLAUDE_CODE_MAX_CONTEXT_TOKENS", n.to_string()));
+            }
+            v
+        }
+    }
+}
+
+fn cmd_env(ctx: &Ctx, name: Option<&str>, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
+    let active = ctx.store.file.active_account_id.clone();
+    let p = match name {
+        Some(n) => match ctx.find_by_name(n) {
+            Ok(p) => p,
+            Err(m) => {
+                w!(err, "{m}");
+                return Ok(1);
+            }
+        },
+        None => match ctx.store.file.active().cloned() {
+            Some(p) => p,
+            None => {
+                w!(err, "활성 계정이 없습니다.");
+                return Ok(1);
+            }
+        },
+    };
+    if p.kind == AccountKind::Oauth && active.as_deref() != Some(p.id.as_str()) {
+        w!(
+            err,
+            "{} 은(는) 로그인 자격 파일을 쓰는 계정이라 세션별로 고를 수 없습니다 — mobius switch {} 로 전환하세요.",
+            p.nickname,
+            p.nickname
+        );
+        return Ok(1);
+    }
+    let secret = ctx.store.env_secret(&p.id)?;
+    if p.kind.is_env() && secret.is_none() {
+        w!(
+            err,
+            "{} 의 토큰이나 키가 저장돼 있지 않습니다 — mobius add 로 다시 등록하세요.",
+            p.nickname
+        );
+        return Ok(1);
+    }
+    let exports = session_exports(&p, secret.as_deref());
+    let unset: Vec<&str> = SESSION_VARS
+        .iter()
+        .copied()
+        .filter(|v| !exports.iter().any(|(k, _)| k == v))
+        .collect();
+    if !unset.is_empty() {
+        w!(out, "unset {}", unset.join(" "));
+    }
+    for (k, v) in &exports {
+        w!(out, "export {k}={}", sh_quote(v));
+    }
+    Ok(0)
+}
+
 const SERVICE_UNIT: &str = "[Unit]
 Description=Mobius — Claude Code 계정 자동 전환 데몬
 After=network-online.target
@@ -783,6 +993,34 @@ pub fn run_with(argv: &[String], deps: &Deps, out: &mut dyn Write, err: &mut dyn
             Cmd::Status => cmd_status(&mut ctx, deps, out),
             Cmd::Capture { name } => cmd_capture(&mut ctx, &name, out, err),
             Cmd::Advisory { mode, threshold } => cmd_advisory(&mut ctx, mode, threshold, out, err),
+            Cmd::Add {
+                name,
+                oauth_token,
+                api_base_url,
+                model,
+                context_tokens,
+            } => {
+                let spec = match (oauth_token, api_base_url) {
+                    (true, _) => EnvAccountSpec {
+                        nickname: name,
+                        kind: AccountKind::OauthToken,
+                        ..Default::default()
+                    },
+                    (false, Some(url)) => EnvAccountSpec {
+                        nickname: name,
+                        kind: AccountKind::Api,
+                        base_url: url.trim_end_matches('/').to_string(),
+                        model: model.unwrap_or_default(),
+                        context_tokens,
+                    },
+                    (false, None) => {
+                        w!(err, "--oauth-token 또는 --api-base-url URL --model MODEL 중 하나가 필요합니다.");
+                        return Ok(2);
+                    }
+                };
+                cmd_add(&mut ctx, deps, &spec, out, err)
+            }
+            Cmd::Env { name } => cmd_env(&ctx, name.as_deref(), out, err),
             Cmd::Auto { .. } => unreachable!("위에서 처리"),
         }
     })();

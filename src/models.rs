@@ -146,6 +146,42 @@ impl AdvisoryRecord {
     }
 }
 
+/// 계정이 Claude Code 에 자격을 넘기는 방식.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AccountKind {
+    /// claude /login 자격 파일(~/.claude/.credentials.json)을 바꿔 끼운다.
+    #[default]
+    Oauth,
+    /// `claude setup-token` 장기 토큰 — CLAUDE_CODE_OAUTH_TOKEN 으로 넘긴다.
+    OauthToken,
+    /// Anthropic Messages 호환 API(Raon 등) — ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN 으로 넘긴다.
+    Api,
+}
+
+impl AccountKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Oauth => "oauth",
+            Self::OauthToken => "oauthToken",
+            Self::Api => "api",
+        }
+    }
+
+    /// 모르는 값은 oauth 로 읽는다(관대 디코드).
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "oauthToken" => Self::OauthToken,
+            "api" => Self::Api,
+            _ => Self::Oauth,
+        }
+    }
+
+    /// 자격 파일이 아니라 세션 환경변수로 넘기는 계정인가.
+    pub fn is_env(self) -> bool {
+        self != Self::Oauth
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AccountProfile {
     pub id: String,
@@ -167,6 +203,11 @@ pub struct AccountProfile {
     pub codex_account_id: Option<String>,
     pub codex_plan_type: String,
     pub has_claude_credentials: bool,
+    pub kind: AccountKind,
+    /// api 계정의 base URL, 모델, 문맥 창(토큰). 비밀이 아니므로 accounts.json 에 둔다.
+    pub api_base_url: String,
+    pub api_model: String,
+    pub api_context_tokens: Option<u64>,
 }
 
 impl AccountProfile {
@@ -188,6 +229,10 @@ impl AccountProfile {
             codex_account_id: None,
             codex_plan_type: String::new(),
             has_claude_credentials: true,
+            kind: AccountKind::Oauth,
+            api_base_url: String::new(),
+            api_model: String::new(),
+            api_context_tokens: None,
         }
     }
 
@@ -209,6 +254,10 @@ impl AccountProfile {
             "codexAccountID": self.codex_account_id,
             "codexPlanType": self.codex_plan_type,
             "hasClaudeCredentials": self.has_claude_credentials,
+            "kind": self.kind.as_str(),
+            "apiBaseURL": self.api_base_url,
+            "apiModel": self.api_model,
+            "apiContextTokens": self.api_context_tokens,
         })
     }
 
@@ -230,6 +279,10 @@ impl AccountProfile {
             codex_account_id: opt_str(d, "codexAccountID"),
             codex_plan_type: get_str(d, "codexPlanType", ""),
             has_claude_credentials: get_bool(d, "hasClaudeCredentials", true),
+            kind: AccountKind::parse(&get_str(d, "kind", "oauth")),
+            api_base_url: get_str(d, "apiBaseURL", ""),
+            api_model: get_str(d, "apiModel", ""),
+            api_context_tokens: d.get("apiContextTokens").and_then(Value::as_u64),
         })
     }
 
@@ -404,6 +457,10 @@ pub struct CodexCredentialsSnapshot {
 pub struct AccountSecrets {
     pub claude: Option<CredentialsSnapshot>,
     pub codex: Option<CodexCredentialsSnapshot>,
+    /// oauthToken 계정의 setup-token.
+    pub oauth_token: Option<String>,
+    /// api 계정의 키.
+    pub api_key: Option<String>,
 }
 
 impl AccountSecrets {
@@ -418,6 +475,12 @@ impl AccountSecrets {
             out.insert("codexAuthText".into(), Value::String(text));
             out.insert("codexAccountID".into(), Value::String(x.account_id.clone()));
             out.insert("codexPlanType".into(), Value::String(x.plan_type.clone()));
+        }
+        if let Some(t) = &self.oauth_token {
+            out.insert("oauthToken".into(), Value::String(t.clone()));
+        }
+        if let Some(k) = &self.api_key {
+            out.insert("apiKey".into(), Value::String(k.clone()));
         }
         Ok(Value::Object(out))
     }
@@ -439,7 +502,12 @@ impl AccountSecrets {
             }),
             _ => None,
         };
-        Ok(Self { claude, codex })
+        Ok(Self {
+            claude,
+            codex,
+            oauth_token: opt_str(d, "oauthToken").filter(|s| !s.is_empty()),
+            api_key: opt_str(d, "apiKey").filter(|s| !s.is_empty()),
+        })
     }
 }
 

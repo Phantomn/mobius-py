@@ -22,4 +22,5 @@ pub mod store;
 pub mod switcher;
 pub mod timeutil;
 pub mod token_refresher;
+pub mod token_usage;
 pub mod usage;

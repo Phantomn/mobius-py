@@ -13,12 +13,12 @@ use crate::env::MobiusEnvironment;
 use crate::error::Result;
 use crate::fallback_check::{FallbackAuthChecker, FallbackCheckResult};
 use crate::log_watcher::SessionLogWatcher;
-use crate::models::{AdvisoryRecord, RateLimitInfo, UsageSnapshot};
+use crate::models::{AccountKind, AdvisoryRecord, RateLimitInfo, UsageSnapshot};
 use crate::notify::notify;
 use crate::ratelimit_parser::{HitKind, RateLimitHit};
 use crate::store::AccountStore;
 use crate::switcher::Switcher;
-use crate::{codex_usage, credentials, timeutil, usage};
+use crate::{codex_usage, credentials, timeutil, token_usage, usage};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -66,6 +66,24 @@ pub enum Verdict {
     Unknown,
 }
 
+/// 사용량 스냅샷으로 hit 를 판정하고, 확정이면 기록할 한도를 만든다.
+fn confirmed_limit(
+    snap: &UsageSnapshot,
+    hit: &RateLimitHit,
+    now: f64,
+) -> (Verdict, Option<RateLimitInfo>) {
+    let (verdict, reset) = verify_verdict(snap, hit, now);
+    if verdict != Verdict::Confirmed {
+        return (verdict, None);
+    }
+    // API 가 시각을 안 줬을 때만 로그/24h 폴백에 기댄다
+    let reset = reset.unwrap_or_else(|| hit.effective_resets_at(now));
+    (
+        verdict,
+        Some(RateLimitInfo::new(reset, now, hit.model_scoped, "claude")),
+    )
+}
+
 /// usage 스냅샷으로 hit 를 판정한다 — 순수 함수(네트워크, IO 없음).
 /// 돌려주는 리셋 시각은 Confirmed 일 때만 의미가 있고, None 이면 호출자가 hit 의 폴백(24시간)을 쓴다.
 pub fn verify_verdict(
@@ -102,6 +120,8 @@ pub struct Daemon {
     /// usage 조회 transport — 시험이 네트워크 없이 주입한다(None = 실제 HTTP).
     pub usage_transport: Option<Box<usage::Transport>>,
     pub codex_usage_transport: Option<Box<codex_usage::Transport>>,
+    /// setup-token 사용률 조회 transport — 시험이 주입한다(None = 실제 HTTP).
+    pub token_usage_transport: Option<Box<token_usage::Transport>>,
     /// 알림 출구 — 시험이 가로챈다.
     pub notifier: Notifier,
     last_reconcile: f64,
@@ -136,6 +156,7 @@ impl Daemon {
             fallback_checker: FallbackAuthChecker::default(),
             usage_transport: None,
             codex_usage_transport: None,
+            token_usage_transport: None,
             notifier: Box::new(notify),
             last_reconcile: f64::NEG_INFINITY,
             last_active_sync: f64::NEG_INFINITY,
@@ -808,6 +829,23 @@ impl Daemon {
         }
         self.last_usage_verify.insert(account_id.to_string(), now);
 
+        match profile.kind {
+            AccountKind::Oauth => {}
+            // api 계정은 사용량을 물을 곳이 없다 — 판정 보류.
+            AccountKind::Api => return Ok((Verdict::Unknown, None)),
+            AccountKind::OauthToken => {
+                let Some(token) = self.store.env_secret(account_id)? else {
+                    return Ok((Verdict::Unknown, None));
+                };
+                let usage_snap =
+                    match token_usage::fetch(&token, now, self.token_usage_transport.as_deref()) {
+                        Ok(Some(s)) => s,
+                        _ => return Ok((Verdict::Unknown, None)),
+                    };
+                return Ok(confirmed_limit(&usage_snap, hit, now));
+            }
+        }
+
         // 활성 계정은 라이브 토큰으로 — claude 가 갱신하므로 저장 스냅샷은 낡아 401 오탐이 난다.
         let snap = if self.store.file.active_account_id.as_deref() == Some(account_id) {
             self.switcher.io.read_live_snapshot()?
@@ -823,16 +861,7 @@ impl Daemon {
                 _ => return Ok((Verdict::Unknown, None)), // 네트워크/401/200 아님 — 한도에 대해 아무 말도 안 한다
             };
 
-        let (verdict, reset) = verify_verdict(&usage_snap, hit, now);
-        if verdict != Verdict::Confirmed {
-            return Ok((verdict, None));
-        }
-        // API 가 시각을 안 줬을 때만 로그/24h 폴백에 기댄다
-        let reset = reset.unwrap_or_else(|| hit.effective_resets_at(now));
-        Ok((
-            verdict,
-            Some(RateLimitInfo::new(reset, now, hit.model_scoped, "claude")),
-        ))
+        Ok(confirmed_limit(&usage_snap, hit, now))
     }
 
     // ---------- 주기 점검 ----------
