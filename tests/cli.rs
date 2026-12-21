@@ -8,8 +8,7 @@ use mobius::error::Error;
 use mobius::models::{AccountProfile, CredentialsSnapshot};
 use mobius::store::AccountStore;
 use serde_json::json;
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// tests.test_store._snap
@@ -115,23 +114,59 @@ fn list_queries_usage_with_rotated_live_token() {
     let (a, _) = two_accounts(&env);
     write_live(&env, "A2", "a@x");
     // Python 판은 usage.fetch 를 가로채 blob 을 본다. Rust 에서는 transport 가 받은 토큰을 본다.
-    let seen = Rc::new(RefCell::new(Vec::<String>::new()));
-    let s = seen.clone();
-    let mut d = deps(&env);
-    d.usage_transport = Some(Box::new(move |tok: &str| {
-        s.borrow_mut().push(tok.to_string());
-        Ok((200, b"{}".to_vec()))
-    }));
-
+    // list 는 계정마다 스레드로 조회하므로 순서는 보지 않는다.
+    let (d, seen) = seen_deps(&env);
     assert_eq!(main_with(&d, &["list"]).0, 0);
-    assert_eq!(seen.borrow()[0], "at-A2");
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.contains(&"at-A2".to_string()), "seen: {seen:?}");
+    assert!(!seen.contains(&"at-A".to_string()), "seen: {seen:?}");
+    // 표시만 한다 — 되저장은 데몬 싱크와 switch 의 몫이다(안정 읽기 없이 저장하지 않는다).
     let stored = AccountStore::new(env.env.clone())
         .unwrap()
         .secret(&a.id)
         .unwrap()
         .unwrap()
         .credentials_blob;
-    assert!(String::from_utf8(stored).unwrap().contains("at-A2"));
+    assert!(!String::from_utf8(stored).unwrap().contains("at-A2"));
+}
+
+/// 받은 토큰을 기록하는 usage transport.
+fn seen_deps(env: &TestEnv) -> (Deps, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let s = seen.clone();
+    let mut d = deps(env);
+    d.usage_transport = Some(Box::new(move |tok: &str| {
+        s.lock().unwrap().push(tok.to_string());
+        Ok((200, b"{}".to_vec()))
+    }));
+    (d, seen)
+}
+
+/// accountUuid 를 넣은 자격증명 blob.
+fn blob_with_uuid(token: &str, uuid: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({"claudeAiOauth": {
+        "accessToken": token, "refreshToken": format!("rt-{token}"),
+        "expiresAt": 1_900_000_000_000i64, "accountUuid": uuid,
+    }}))
+    .unwrap()
+}
+
+#[test]
+fn list_ignores_live_token_of_another_account() {
+    // 로그인 도중 — 이메일은 아직 a 인데 토큰은 다른 계정 것이다. 저장 사본으로 조회한다.
+    let env = TestEnv::new();
+    let (a, _) = two_accounts(&env);
+    let mut store = AccountStore::new(env.env.clone()).unwrap();
+    let mut s = store.secret(&a.id).unwrap().unwrap();
+    s.credentials_blob = blob_with_uuid("at-A", "uuid-a");
+    store.set_secret(&s, &a.id).unwrap();
+    std::fs::write(env.env.credentials_file(), blob_with_uuid("at-X", "uuid-x")).unwrap();
+
+    let (d, seen) = seen_deps(&env);
+    assert_eq!(main_with(&d, &["list"]).0, 0);
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.contains(&"at-A".to_string()), "seen: {seen:?}");
+    assert!(!seen.contains(&"at-X".to_string()), "seen: {seen:?}");
 }
 
 #[test]
