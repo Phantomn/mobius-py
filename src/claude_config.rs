@@ -1,7 +1,7 @@
 //! Claude Code 자격증명 2곳(.credentials.json / ~/.claude.json oauthAccount)의 읽기, 쓰기.
 //!
-//! ClaudeConfigIO.swift 의 Linux 판. macOS 와 달리 Keychain 이 없으므로 .credentials.json 파일이
-//! 곧 토큰의 진실의 원천이다(Keychain 폴백 없음).
+//! ClaudeConfigIO.swift 포팅. 토큰의 진실의 원천은 Linux 에서 .credentials.json 파일이고, macOS 에서 로그인 키체인이다
+//! (env.keychain). macOS 의 파일은 키체인 항목이 없을 때만 읽는다.
 
 use crate::env::MobiusEnvironment;
 use crate::error::{Error, Result};
@@ -32,7 +32,11 @@ impl ClaudeConfigIO {
 
     /// 현재 로그인 상태의 스냅샷. 로그아웃(자격증명 파일 없음, 빈 파일)이면 None.
     pub fn read_live_snapshot(&self) -> Result<Option<CredentialsSnapshot>> {
-        let Ok(blob) = fs::read(self.env.credentials_file()) else {
+        let held = match &self.env.keychain {
+            Some(keychain) => keychain.read()?,
+            None => None,
+        };
+        let Some(blob) = held.or_else(|| fs::read(self.env.credentials_file()).ok()) else {
             return Ok(None);
         };
         if blob.is_empty() {
@@ -97,7 +101,14 @@ impl ClaudeConfigIO {
     // ---------- 쓰기 ----------
 
     pub fn write_live_snapshot(&self, snap: &CredentialsSnapshot) -> Result<()> {
-        write_atomic(&snap.credentials_blob, &self.env.credentials_file(), 0o600)?;
+        let file = self.env.credentials_file();
+        if let Some(keychain) = &self.env.keychain {
+            keychain.write(&snap.credentials_blob)?;
+        }
+        // macOS 에서는 없던 평문 토큰 파일을 만들지 않는다. 이미 있으면 낡은 토큰이 남지 않게 함께 바꾼다.
+        if self.env.keychain.is_none() || file.exists() {
+            write_atomic(&snap.credentials_blob, &file, 0o600)?;
+        }
         self.patch_oauth_account(snap.oauth_account.as_ref())
     }
 

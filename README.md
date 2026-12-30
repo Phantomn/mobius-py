@@ -23,15 +23,28 @@ upstream 변경을 반영할 때는 [PORTING.md](PORTING.md)의 대응표를 갱
 
 ## macOS 원본과의 차이
 
+아래는 Linux 기준이다. macOS 에서 쓰는 법은 "macOS 에서 쓰기" 에 있다.
+
 Linux의 Claude Code는 자격증명을 **Keychain이 아니라 `~/.claude/.credentials.json`
 파일**에 저장한다. 따라서 계정 전환은 두 파일의 스왑으로 이뤄진다:
 
 - `~/.claude/.credentials.json` (토큰 blob, 통째 교체)
 - `~/.claude.json` 의 `oauthAccount` (이메일/조직 메타)
 
-이 차이 때문에 원본의 `KeychainClient` 계열 수정(`security` CLI의 4KB 한계·hex 인코딩
-등)은 이 포크에 대응물이 없다. 반대로 macOS 앱이 UI 이벤트(팝오버 열기)로 돌리던 주기
+반대로 macOS 앱이 UI 이벤트(팝오버 열기)로 돌리던 주기
 작업은 데몬의 시간 게이트로 옮겨야 한다.
+
+### macOS 에서 쓰기
+
+macOS 의 Claude Code 는 토큰을 로그인 키체인의 `Claude Code-credentials` 항목에 둔다. mobius 는 그 항목을
+`/usr/bin/security` 로 읽고 쓴다(`src/keychain.rs`, 원본 `KeychainClient.swift` 의 규칙). 없던
+`.credentials.json` 파일은 만들지 않는다. SSH 로 접속한 셸에서는 키체인이 잠겨 있어 실패하므로 맥 화면에서 연
+터미널에서 쓴다. `MOBIUS_HOME` 을 주면 키체인을 건드리지 않고 그 홈의 파일만 쓴다.
+
+다른 기계의 로그인 계정(`secrets/`)을 복사해 오지 않는다. 한쪽이 토큰을 갱신하면 다른 쪽 사본이 무효가 된다. 맥에서
+`claude` 로 로그인한 뒤 `mobius capture <이름>` 으로 계정마다 등록한다.
+
+`mobius auto --install-service` 는 launchd 에이전트(`~/Library/LaunchAgents/dev.mobius.auto.plist`)를 쓴다.
 
 ## 설치
 

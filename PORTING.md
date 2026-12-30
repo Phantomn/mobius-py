@@ -28,7 +28,7 @@ upstream **[chussum/mobius](https://github.com/chussum/mobius)** (Swift/macOS) �
 | `MobiusCore/MobiusEnvironment.swift` | `src/env.rs` |
 | `MobiusApp/AppState.swift` (틱 루프) | `src/daemon.rs` |
 | `mobius/Mobius.swift` (CLI) | `src/cli.rs` |
-| `MobiusCore/KeychainClient.swift` | **없음** — Linux는 파일이 진실의 원천 |
+| `MobiusCore/KeychainClient.swift` | `src/keychain.rs` — macOS 에서만 쓴다. Linux 는 파일이 진실의 원천. 네이티브 API 폴백은 옮기지 않았다 |
 | `MobiusApp/Views/*`, `SyncEngine`, `DesktopSwitcher`, `UpdateChecker` | **없음** — macOS 전용 |
 | `MobiusCore/Codex*` | **미포팅** — Claude 경로만 옮겼다 |
 | `MobiusCore/AuthSuspicion.swift`, `UsagePollBreaker.swift` | **미포팅** (아래 갭 참조) |
@@ -70,9 +70,8 @@ upstream **[chussum/mobius](https://github.com/chussum/mobius)** (Swift/macOS) �
 
 ### 구조적 차이 (판정에 반복해서 쓰인다)
 
-1. **Keychain 없음.** upstream의 `security` CLI 우회로(파티션 도장, 4KB 한계,
-   `-w` hex 인코딩)는 이 포크에 대응물이 없다. `KeychainClient.swift`만 건드리는
-   커밋은 자동으로 "해당 없음"이다.
+1. **Keychain 은 macOS 에서만.** `security` CLI 우회로(파티션 도장, 4KB 한계, `-w` hex 인코딩)는
+   `src/keychain.rs` 에 있다. `KeychainClient.swift` 를 건드리는 커밋은 이 파일에 반영할지 본다.
 2. **UI 이벤트 없음.** macOS 앱이 "팝오버 열 때" 하던 일은 데몬의 시간 게이트로
    옮겨야 한다. 그냥 빼면 그 경로가 통째로 사라진다 — 실제로 그렇게 사고가 났다
    (아래 `usage.py` 항목).
@@ -88,8 +87,8 @@ upstream **[chussum/mobius](https://github.com/chussum/mobius)** (Swift/macOS) �
 
 | 커밋 | 내용 | 판정 |
 |---|---|---|
-| `68b68d4` | `security -i` 4KB 초과 시 잘린 쓰기 → argv(`-X` hex) 우회 | **해당 없음** — Keychain 미사용 |
-| `5ad6afe` | `security -w`가 비출력 바이트를 hex로 반환 → blob 손상 | **해당 없음** — Keychain 미사용 |
+| `68b68d4` | `security -i` 4KB 초과 시 잘린 쓰기 → argv(`-X` hex) 우회 | **적용** — `src/keychain.rs` |
+| `5ad6afe` | `security -w`가 비출력 바이트를 hex로 반환 → blob 손상 | **적용** — `src/keychain.rs` |
 | `7fc66d2` | `URLSession.shared`가 Bearer 토큰을 디스크 캐시에 평문 저장 (#12) | **해당 없음** — 근거 아래 |
 | `b40c026` | 위 픽스의 테스트가 빈 단언이었음 → 전송 경로 주입 단언 | **적용** |
 | `b6dcd0e` | 버전 0.5.1 | 해당 없음 |
