@@ -1,7 +1,7 @@
 //! CLI — list / switch / status / capture / auto (Mobius.swift 포팅 + 데몬/서비스).
 //!
 //! auto on|off 는 자동 전환 플래그 토글, auto --watch 는 foreground 데몬, auto --install-service 는
-//! systemd user unit 생성.
+//! systemd user unit(macOS 는 launchd 에이전트) 생성.
 
 use crate::claude_config::ClaudeConfigIO;
 use crate::codex_config::CodexConfigIO;
@@ -105,7 +105,7 @@ enum Cmd {
         /// foreground 자동 전환 데몬 실행
         #[arg(long)]
         watch: bool,
-        /// systemd user unit 생성
+        /// systemd user unit 생성(macOS 는 launchd 에이전트)
         #[arg(long)]
         install_service: bool,
     },
@@ -909,9 +909,74 @@ RestartSec=5
 WantedBy=default.target
 ";
 
+const AGENT_LABEL: &str = "dev.mobius.auto";
+// ProcessType 이 없으면 launchd 가 CPU 와 디스크를 줄인다. PATH 는 Codex 와 security 를 찾는 데 쓴다.
+const AGENT: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{exe}</string>
+    <string>auto</string>
+    <string>--watch</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>{log}</string>
+  <key>StandardErrorPath</key>
+  <string>{log}</string>
+</dict>
+</plist>
+"#;
+
+/// launchd 에이전트의 plist. launchd 는 ~ 를 풀지 않으므로 절대 경로로 쓴다.
+fn agent_plist(exe: &str, log: &str) -> String {
+    let xml = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    };
+    AGENT
+        .replace("{label}", AGENT_LABEL)
+        .replace("{exe}", &xml(exe))
+        .replace("{log}", &xml(log))
+}
+
+fn install_agent(exe: &str, out: &mut dyn Write) -> Result<i32> {
+    #[allow(deprecated)]
+    let library = std::env::home_dir().unwrap_or_default().join("Library");
+    let agents = library.join("LaunchAgents");
+    let log = library.join("Logs").join("mobius.log");
+    std::fs::create_dir_all(&agents)?;
+    let plist = agents.join(format!("{AGENT_LABEL}.plist"));
+    std::fs::write(&plist, agent_plist(exe, &log.display().to_string()))?;
+    w!(out, "launchd 에이전트 작성: {}", plist.display());
+    w!(out, "활성화:");
+    w!(
+        out,
+        "  launchctl bootstrap gui/$(id -u) {}",
+        plist.display()
+    );
+    w!(out, "다시 띄우기:");
+    w!(out, "  launchctl kickstart -k gui/$(id -u)/{AGENT_LABEL}");
+    w!(out, "로그: tail -f {}", log.display());
+    Ok(0)
+}
+
 fn install_service(out: &mut dyn Write) -> Result<i32> {
     let exe =
         std::env::current_exe().map_or_else(|_| "mobius".to_string(), |p| p.display().to_string());
+    if cfg!(target_os = "macos") {
+        return install_agent(&exe, out);
+    }
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)

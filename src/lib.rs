@@ -14,6 +14,7 @@ pub mod error;
 pub mod fallback_check;
 pub mod fsutil;
 pub mod http;
+pub mod keychain;
 pub mod log_watcher;
 pub mod models;
 pub mod notify;

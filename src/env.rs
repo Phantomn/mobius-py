@@ -3,6 +3,7 @@
 //! 테스트와 격리 실행은 MOBIUS_HOME 환경변수로 홈을 재지정한다. MOBIUS_HOME 이 설정되면
 //! 앱 데이터(accounts.json, secrets/)도 그 홈 아래로 따라가 완전 격리된다.
 
+use crate::keychain::Keychain;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -10,6 +11,8 @@ pub struct MobiusEnvironment {
     pub home: PathBuf,
     // 환경변수를 매번 읽지 않고 생성 시점에 굳힌다 — 시험이 프로세스 전역 env 를 건드리지 않게.
     data_root: PathBuf,
+    /// macOS 의 claude 는 토큰을 로그인 키체인에 둔다. 격리 홈과 Linux 는 None(자격증명 파일).
+    pub keychain: Option<Keychain>,
 }
 
 impl MobiusEnvironment {
@@ -17,7 +20,11 @@ impl MobiusEnvironment {
     pub fn with_home(home: impl Into<PathBuf>) -> Self {
         let home = home.into();
         let data_root = home.join(".local").join("share");
-        Self { home, data_root }
+        Self {
+            home,
+            data_root,
+            keychain: None,
+        }
     }
 
     pub fn live() -> Self {
@@ -30,7 +37,11 @@ impl MobiusEnvironment {
             Some(x) => PathBuf::from(x),
             None => home.join(".local").join("share"),
         };
-        Self { home, data_root }
+        Self {
+            home,
+            data_root,
+            keychain: cfg!(target_os = "macos").then(Keychain::claude),
+        }
     }
 
     pub fn claude_dir(&self) -> PathBuf {
@@ -42,7 +53,7 @@ impl MobiusEnvironment {
         self.home.join(".claude.json")
     }
 
-    /// ~/.claude/.credentials.json (0600) — Linux 는 이 파일이 토큰의 진실의 원천.
+    /// ~/.claude/.credentials.json (0600) — Linux 는 이 파일이 토큰의 진실의 원천. macOS 는 키체인이 비었을 때의 폴백.
     pub fn credentials_file(&self) -> PathBuf {
         self.claude_dir().join(".credentials.json")
     }
