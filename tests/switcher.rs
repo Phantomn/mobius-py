@@ -167,6 +167,25 @@ fn switch_changes_codex_auth_for_unified_account() {
 }
 
 #[test]
+fn switch_keeps_refreshed_codex_login() {
+    let env = TestEnv::new();
+    let (mut store, sw, id_a, id_b) = setup_two(&env);
+    let codex_io = CodexConfigIO::new(env.home.clone());
+    store
+        .upsert_codex_profile("b", &codex_snap("at-old", "acct"))
+        .unwrap();
+    // 등록한 뒤 Codex CLI 가 토큰을 갱신했다.
+    let fresh = codex_snap("at-new", "acct").auth_blob;
+    codex_io.write_auth(&fresh).unwrap();
+
+    sw.switch_to(&mut store, &id_b).unwrap();
+    assert_eq!(codex_io.read_auth().unwrap().raw_blob, fresh);
+    assert_eq!(store.codex_secret(&id_b).unwrap().unwrap().auth_blob, fresh);
+    sw.switch_to(&mut store, &id_a).unwrap();
+    assert_eq!(codex_io.read_auth().unwrap().raw_blob, fresh);
+}
+
+#[test]
 fn reconcile_does_not_undo_codex_only_active_account() {
     let env = TestEnv::new();
     write_live(&env, "A", "a@example.com");

@@ -46,6 +46,25 @@ impl Switcher {
         Ok(Some(id))
     }
 
+    /// 현재 Codex 로그인을 같은 Codex 계정을 가진 프로필에 되저장한다. Codex CLI 가 토큰을 갱신하면
+    /// 저장본의 refresh 토큰은 폐기되므로, 되저장 없이 저장본을 쓰면 Codex 로그인이 풀린다.
+    fn resave_live_codex(&self, store: &mut AccountStore) -> Result<()> {
+        let Ok(live) = self.codex_io.read_snapshot() else {
+            return Ok(());
+        };
+        let ids: Vec<String> = store
+            .file
+            .accounts
+            .iter()
+            .filter(|a| a.codex_account_id.as_deref() == Some(&live.account_id))
+            .map(|a| a.id.clone())
+            .collect();
+        for id in ids {
+            store.set_codex_secret(&live, &id)?;
+        }
+        Ok(())
+    }
+
     /// 활성 계정 스냅샷을 라이브(갱신된 토큰)와 동기화한다. 안정 읽기로 레이스 회피.
     ///
     /// 반환: **이번 호출에서 실제로 새 스냅샷을 썼는지.** 호출자는 이 값으로 "활성 계정의 저장 secret 이
@@ -82,6 +101,8 @@ impl Switcher {
             self.resave_live_into_matching_profile(store)?;
             return store.set_active(Some(account_id));
         }
+        // 대상이 지금 쓰는 Codex 계정을 가졌을 수 있으므로 저장본을 읽기 전에 되저장한다.
+        self.resave_live_codex(store)?;
         let claude_target = store.secret(account_id)?;
         let codex_target = store.codex_secret(account_id)?;
         if claude_target.is_none() && codex_target.is_none() {

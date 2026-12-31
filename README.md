@@ -67,7 +67,8 @@ Python 판 데몬이 Rust 판보다 무거웠던 이유와 실측은 [PORTING.md
 ## 사용법
 
 ```bash
-mobius capture <이름>     # 현재 Claude/Codex 로그인 자격을 하나의 계정 프로필로 저장
+mobius capture <이름>     # 현재 Claude 로그인을 계정으로 저장 (Claude 로그인이 없으면 Codex)
+mobius capture <이름> --codex   # 현재 Codex 로그인을 그 계정에 붙이기
 mobius list              # 등록된 계정 목록 (● = 현재 활성)
 mobius switch <이름>      # 해당 계정으로 전환
 mobius move <from> <to>  # fallback 순서 변경 (list의 fallback 번호, 예: move 3 1)
@@ -82,16 +83,16 @@ mobius auto --install-service   # systemd user unit 생성
 
 ### 계정 등록 절차
 
-1. Claude 또는 Codex에서 계정 A로 로그인 → `mobius capture 회사계정`
+1. Claude에서 계정 A로 로그인 → `mobius capture 회사계정`
 2. 다른 계정으로 로그인 → `mobius capture 개인계정`
 3. `mobius list` 로 확인. 모든 계정은 하나의 primary/fallback 순서를 공유한다.
 
 같은 이메일로 팀 조직과 개인 조직을 함께 쓰면 조직마다 따로 로그인해 각각 다른 이름으로 `capture`한다.
 Claude 계정은 이메일과 `~/.claude.json` 의 `organizationUuid` 로 구분하며, `list` 에 조직 이름이 함께 보인다.
 
-Claude와 Codex 자격이 같은 계정에 로그인되어 있을 때 같은 이름으로 다시 `capture`하면
-하나의 프로필에 두 자격이 병합된다. `mobius switch <이름>`은 해당 프로필에 저장된 자격을
-교체하며, Codex 플러그인은 다음 작업부터 교체된 `~/.codex/auth.json`을 사용한다.
+`capture`는 Claude 로그인만 저장한다. Codex 로그인도 함께 바꾸고 싶은 계정에만
+`mobius capture <이름> --codex` 로 붙인다. `mobius switch <이름>`은 해당 프로필에 저장된 자격을
+교체하며(바꾸기 전에 지금 쓰는 Codex 로그인을 되저장한다), Codex 플러그인은 다음 작업부터 교체된 `~/.codex/auth.json`을 사용한다.
 
 ### setup-token 과 호환 API 계정 (Raon 등)
 

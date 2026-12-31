@@ -63,10 +63,13 @@ enum Cmd {
     },
     /// 현재 상태
     Status,
-    /// 현재 claude 로그인 계정을 프로필로 캡처
+    /// 현재 claude 로그인 계정을 프로필로 캡처 (claude 로그인이 없으면 Codex 로그인)
     Capture {
         /// 저장할 닉네임
         name: String,
+        /// claude 대신 현재 Codex 로그인을 이 계정에 붙인다
+        #[arg(long)]
+        codex: bool,
     },
     /// setup-token 이나 호환 API(Raon 등)를 계정으로 등록 — 토큰이나 키는 표준 입력으로 받는다
     Add {
@@ -708,23 +711,35 @@ fn cmd_advisory(
     Ok(0)
 }
 
-fn cmd_capture(ctx: &mut Ctx, name: &str, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32> {
-    let claude_snap = ctx.switcher.io.read_live_snapshot()?;
-    let codex_snap = ctx.switcher.codex_io.read_snapshot().ok();
-    if claude_snap.is_none() && codex_snap.is_none() {
-        w!(err, "Claude 또는 Codex 로그인 상태가 아닙니다.");
-        return Ok(1);
-    }
-    let made = (|| -> Result<AccountProfile> {
-        let mut p = match &claude_snap {
-            Some(s) => Some(ctx.store.upsert_profile(name, s)?),
-            None => None,
-        };
-        if let Some(c) = &codex_snap {
-            p = Some(ctx.store.upsert_codex_profile(name, c)?);
+fn cmd_capture(
+    ctx: &mut Ctx,
+    name: &str,
+    codex: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<i32> {
+    // 한 번에 한 로그인만 저장한다. 둘을 함께 저장하면 Claude 계정을 더할 때마다 같은 Codex 로그인이
+    // 따라붙고, 그 로그인을 이미 가진 다른 계정이 활성으로 바뀐다.
+    let claude_snap = if codex {
+        None
+    } else {
+        ctx.switcher.io.read_live_snapshot()?
+    };
+    let (made, kind) = match &claude_snap {
+        Some(s) => (ctx.store.upsert_profile(name, s), "Claude"),
+        None => {
+            let Ok(c) = ctx.switcher.codex_io.read_snapshot() else {
+                let what = if codex {
+                    "Codex"
+                } else {
+                    "Claude 또는 Codex"
+                };
+                w!(err, "{what} 로그인 상태가 아닙니다.");
+                return Ok(1);
+            };
+            (ctx.store.upsert_codex_profile(name, &c), "Codex")
         }
-        p.ok_or_else(|| Error::Other("계정을 만들지 못했습니다".into()))
-    })();
+    };
     let p = match made {
         Ok(p) => p,
         Err(e) => {
@@ -732,21 +747,23 @@ fn cmd_capture(ctx: &mut Ctx, name: &str, out: &mut dyn Write, err: &mut dyn Wri
             return Ok(1);
         }
     };
-    ctx.store.set_active(Some(&p.id))?;
-    let mut attached = Vec::new();
-    if claude_snap.is_some() {
-        attached.push("Claude");
-    }
-    if codex_snap.is_some() {
-        attached.push("Codex");
+    // --codex 는 로그인을 붙이기만 한다 — 지금 쓰는 Claude 계정 표시는 그대로 둔다.
+    if !codex || ctx.store.file.active_account_id.is_none() {
+        ctx.store.set_active(Some(&p.id))?;
     }
     w!(
         out,
-        "캡처 완료: {} <{}> ({})",
+        "캡처 완료: {} <{}> ({kind})",
         p.nickname,
-        p.email_address,
-        attached.join(", ")
+        p.email_address
     );
+    if p.nickname != name {
+        w!(
+            out,
+            "※ 이 로그인은 이미 '{}' 계정에 있어 그 계정을 갱신했습니다.",
+            p.nickname
+        );
+    }
     Ok(0)
 }
 
@@ -1056,7 +1073,7 @@ pub fn run_with(argv: &[String], deps: &Deps, out: &mut dyn Write, err: &mut dyn
             Cmd::Move { src, dst } => cmd_move(&mut ctx, src, dst, out, err),
             Cmd::Remove { name } => cmd_remove(&mut ctx, &name, out, err),
             Cmd::Status => cmd_status(&mut ctx, deps, out),
-            Cmd::Capture { name } => cmd_capture(&mut ctx, &name, out, err),
+            Cmd::Capture { name, codex } => cmd_capture(&mut ctx, &name, codex, out, err),
             Cmd::Advisory { mode, threshold } => cmd_advisory(&mut ctx, mode, threshold, out, err),
             Cmd::Add {
                 name,
