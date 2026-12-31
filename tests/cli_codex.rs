@@ -3,7 +3,7 @@
 //! transport(HTTP 응답)를 주입하므로, 같은 스냅샷이 나오는 wham/usage 응답 JSON 을 돌려준다.
 mod common;
 
-use common::TestEnv;
+use common::{write_live, TestEnv};
 use mobius::cli::{self, Deps};
 use mobius::store::AccountStore;
 use serde_json::json;
@@ -114,4 +114,61 @@ fn capture_registers_codex_in_shared_account_pool() {
         "account-12345678"
     );
     assert!(out.contains("캡처 완료"), "out: {out}");
+}
+
+#[test]
+fn capture_saves_only_claude_when_both_logged_in() {
+    let env = TestEnv::new();
+    write_auth(&env);
+    // Codex 로그인이 먼저 다른 계정으로 등록돼 있어도 새 Claude 계정이 활성이 된다.
+    assert_eq!(main_with(&base_deps(&env), &["capture", "cx"]).0, 0);
+    write_live(&env, "A", "a@example.com");
+
+    let (code, out) = main_with(&base_deps(&env), &["capture", "team"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("캡처 완료: team <a@example.com> (Claude)"),
+        "out: {out}"
+    );
+    let store = AccountStore::new(env.env.clone()).unwrap();
+    let team = store
+        .file
+        .accounts
+        .iter()
+        .find(|a| a.nickname == "team")
+        .unwrap();
+    assert_eq!(team.codex_account_id, None);
+    assert!(store.codex_secret(&team.id).unwrap().is_none());
+    assert_eq!(
+        store.file.active_account_id.as_deref(),
+        Some(team.id.as_str())
+    );
+}
+
+#[test]
+fn capture_codex_flag_attaches_codex_and_keeps_active() {
+    let env = TestEnv::new();
+    write_live(&env, "A", "a@example.com");
+    assert_eq!(main_with(&base_deps(&env), &["capture", "team"]).0, 0);
+    assert_eq!(
+        main_with(&base_deps(&env), &["capture", "team", "--codex"]).0,
+        1
+    );
+    write_auth(&env);
+
+    let (code, out) = main_with(&base_deps(&env), &["capture", "team", "--codex"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("(Codex)"), "out: {out}");
+    // 이미 team 에 있는 로그인을 다른 이름으로 붙이면 team 을 갱신했다고 알린다.
+    let (_, out) = main_with(&base_deps(&env), &["capture", "other", "--codex"]);
+    assert!(out.contains("이미 'team' 계정에 있어"), "out: {out}");
+    let store = AccountStore::new(env.env.clone()).unwrap();
+    assert_eq!(store.file.accounts.len(), 1);
+    let team = &store.file.accounts[0];
+    assert!(store.secret(&team.id).unwrap().is_some());
+    assert!(store.codex_secret(&team.id).unwrap().is_some());
+    assert_eq!(
+        store.file.active_account_id.as_deref(),
+        Some(team.id.as_str())
+    );
 }
