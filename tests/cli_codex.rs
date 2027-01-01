@@ -172,3 +172,61 @@ fn capture_codex_flag_attaches_codex_and_keeps_active() {
         Some(team.id.as_str())
     );
 }
+
+#[test]
+fn capture_codex_flag_moves_login_to_named_account() {
+    let env = TestEnv::new();
+    write_live(&env, "P", "p@example.com");
+    assert_eq!(main_with(&base_deps(&env), &["capture", "personal"]).0, 0);
+    write_auth(&env);
+    let cap = |args: &[&str]| main_with(&base_deps(&env), args);
+    assert_eq!(cap(&["capture", "personal", "--codex"]).0, 0);
+    write_live(&env, "T", "t@example.com");
+    assert_eq!(cap(&["capture", "team"]).0, 0);
+
+    let (code, out) = cap(&["capture", "team", "--codex"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("'personal' 에서 옮겨 왔습니다"), "out: {out}");
+    let store = AccountStore::new(env.env.clone()).unwrap();
+    let by = |n: &str| {
+        store
+            .file
+            .accounts
+            .iter()
+            .find(|a| a.nickname == n)
+            .unwrap()
+    };
+    assert!(store.codex_secret(&by("team").id).unwrap().is_some());
+    assert!(store.secret(&by("team").id).unwrap().is_some());
+    assert!(store.codex_secret(&by("personal").id).unwrap().is_none());
+    assert!(store.secret(&by("personal").id).unwrap().is_some());
+    assert_eq!(by("personal").codex_account_id, None);
+}
+
+#[test]
+fn capture_codex_flag_absorbs_auto_registered_codex_account() {
+    let env = TestEnv::new();
+    write_auth(&env);
+    // Codex 로그인만 있는 계정이 활성인 상태에서 시작한다.
+    assert_eq!(main_with(&base_deps(&env), &["capture", "account-x"]).0, 0);
+    write_live(&env, "T", "t@example.com");
+    assert_eq!(main_with(&base_deps(&env), &["capture", "team"]).0, 0);
+    let mut store = AccountStore::new(env.env.clone()).unwrap();
+    let only = store.file.accounts[0].id.clone();
+    store.set_active(Some(&only)).unwrap();
+    drop(store);
+
+    assert_eq!(
+        main_with(&base_deps(&env), &["capture", "team", "--codex"]).0,
+        0
+    );
+    let store = AccountStore::new(env.env.clone()).unwrap();
+    assert_eq!(store.file.accounts.len(), 1);
+    let team = &store.file.accounts[0];
+    assert_eq!(team.nickname, "team");
+    assert!(store.codex_secret(&team.id).unwrap().is_some());
+    assert_eq!(
+        store.file.active_account_id.as_deref(),
+        Some(team.id.as_str())
+    );
+}

@@ -91,7 +91,7 @@ mobius auto --install-service   # systemd user unit 생성
 Claude 계정은 이메일과 `~/.claude.json` 의 `organizationUuid` 로 구분하며, `list` 에 조직 이름이 함께 보인다.
 
 `capture`는 Claude 로그인만 저장한다. Codex 로그인도 함께 바꾸고 싶은 계정에만
-`mobius capture <이름> --codex` 로 붙인다. `mobius switch <이름>`은 해당 프로필에 저장된 자격을
+`mobius capture <이름> --codex` 로 붙인다(다른 계정에 붙어 있던 같은 로그인은 옮겨 온다). `mobius switch <이름>`은 해당 프로필에 저장된 자격을
 교체하며(바꾸기 전에 지금 쓰는 Codex 로그인을 되저장한다), Codex 플러그인은 다음 작업부터 교체된 `~/.codex/auth.json`을 사용한다.
 
 ### setup-token 과 호환 API 계정 (Raon 등)
