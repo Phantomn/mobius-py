@@ -725,6 +725,7 @@ fn cmd_capture(
     } else {
         ctx.switcher.io.read_live_snapshot()?
     };
+    let mut released = Vec::new();
     let (made, kind) = match &claude_snap {
         Some(s) => (ctx.store.upsert_profile(name, s), "Claude"),
         None => {
@@ -737,7 +738,21 @@ fn cmd_capture(
                 w!(err, "{what} 로그인 상태가 아닙니다.");
                 return Ok(1);
             };
-            (ctx.store.upsert_codex_profile(name, &c), "Codex")
+            let target = ctx
+                .store
+                .file
+                .accounts
+                .iter()
+                .find(|a| codex && a.nickname == name)
+                .map(|a| a.id.clone());
+            let made = match target {
+                Some(id) => ctx.store.attach_codex(&id, &c).map(|(p, from)| {
+                    released = from;
+                    p
+                }),
+                None => ctx.store.upsert_codex_profile(name, &c),
+            };
+            (made, "Codex")
         }
     };
     let p = match made {
@@ -757,6 +772,13 @@ fn cmd_capture(
         p.nickname,
         p.email_address
     );
+    if !released.is_empty() {
+        w!(
+            out,
+            "※ 이 Codex 로그인을 '{}' 에서 옮겨 왔습니다.",
+            released.join("', '")
+        );
+    }
     if p.nickname != name {
         w!(
             out,

@@ -263,6 +263,58 @@ impl AccountStore {
         Ok(self.find(&id)?.clone())
     }
 
+    /// Codex 로그인을 지정한 계정으로 옮긴다. 같은 Codex 계정을 가진 다른 프로필에서는 떼고, 그 로그인만
+    /// 있던 프로필(자동 등록분)은 지운다 — 한 로그인을 두 프로필이 가지면 전환할 때 어느 쪽이 맞는지 모른다.
+    /// 반환: (바뀐 프로필, 이 로그인을 내준 프로필 이름들).
+    pub fn attach_codex(
+        &mut self,
+        account_id: &str,
+        snapshot: &CodexCredentialsSnapshot,
+    ) -> Result<(AccountProfile, Vec<String>)> {
+        if self.find(account_id)?.kind.is_env() {
+            return Err(Error::Other(
+                "토큰이나 API 계정에는 Codex 로그인을 붙일 수 없습니다".into(),
+            ));
+        }
+        // 대상에 먼저 쓴다 — 중간에 실패해도 로그인 사본이 사라지지 않는다.
+        self.set_codex_secret(snapshot, account_id)?;
+        self.update(account_id, |p| {
+            p.codex_account_id = Some(snapshot.account_id.clone());
+            p.codex_plan_type = snapshot.plan_type.clone();
+            p.codex_rate_limit = None;
+        })?;
+        let others: Vec<(String, String)> = self
+            .file
+            .accounts
+            .iter()
+            .filter(|a| {
+                a.id != account_id && a.codex_account_id.as_deref() == Some(&snapshot.account_id)
+            })
+            .map(|a| (a.id.clone(), a.nickname.clone()))
+            .collect();
+        let mut released = Vec::new();
+        for (id, nickname) in others {
+            let mut stored = self.secrets(&id)?.unwrap_or_default();
+            if stored.claude.is_none() {
+                let was_active = self.file.active_account_id.as_deref() == Some(id.as_str());
+                self.remove(&id)?;
+                if was_active {
+                    self.set_active(Some(account_id))?;
+                }
+            } else {
+                stored.codex = None;
+                self.write_secrets(&id, &stored)?;
+                self.update(&id, |p| {
+                    p.codex_account_id = None;
+                    p.codex_plan_type = String::new();
+                    p.codex_rate_limit = None;
+                })?;
+            }
+            released.push(nickname);
+        }
+        Ok((self.find(account_id)?.clone(), released))
+    }
+
     /// oauthToken, api 계정을 등록한다. 같은 닉네임의 같은 종류 계정이 있으면 갱신한다.
     /// 비밀(토큰, 키)은 secrets 파일에만 쓴다.
     pub fn add_env_account(
